@@ -1,0 +1,6 @@
+{
+  "name": "SheetCraft — Merger & Split Excel",
+  "description": "Aplikasi web untuk menggabungkan banyak sheet Excel menjadi satu sheet dan memisahkan satu sheet menjadi beberapa sheet atau file.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
