@@ -23,6 +23,8 @@ export default function App() {
   const [workbooks, setWorkbooks] = useState<ParsedWorkbook[]>([]);
   const [orderedSheetIds, setOrderedSheetIds] = useState<string[]>([]);
   const [selectedSheetIds, setSelectedSheetIds] = useState<Set<string>>(new Set());
+  const [inspectedSheetId, setInspectedSheetId] = useState<string | null>(null);
+  const [previewIntentToken, setPreviewIntentToken] = useState(0);
   const [isDragging, setIsDragging] = useState(false);
   const [isLoadingFiles, setIsLoadingFiles] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
@@ -57,6 +59,9 @@ export default function App() {
         for (const id of incomingSheetIds) next.add(id);
         return next;
       });
+      if (incomingSheetIds.length > 0) {
+        setInspectedSheetId(incomingSheetIds[0]);
+      }
 
       if (activeView === 'guide') {
         setActiveView('merge');
@@ -69,7 +74,7 @@ export default function App() {
     async (fileList: FileList | File[] | null) => {
       if (!fileList || fileList.length === 0) return;
       const filesArray = Array.from(fileList).filter((f) =>
-        /\.(xlsx|xls|csv)$/i.test(f.name)
+        /\.(xlsx|xlsm|xls|csv|ods)$/i.test(f.name)
       );
 
       if (filesArray.length === 0) {
@@ -84,11 +89,22 @@ export default function App() {
       try {
         const parsed = await parseExcelFiles(filesArray);
         const sheetTotal = parsed.reduce((sum, wb) => sum + wb.sheets.length, 0);
-        appendWorkbooks(parsed);
-        showFeedback(
-          'success',
-          `${parsed.length} file berhasil dimuat (${sheetTotal} sheet siap diproses).`
+        const rowTotal = parsed.reduce(
+          (sum, wb) => sum + wb.sheets.reduce((sSum, sh) => sSum + sh.rowCount, 0),
+          0
         );
+        appendWorkbooks(parsed);
+        if (rowTotal === 0) {
+          showFeedback(
+            'error',
+            `${parsed.length} file dimuat (${sheetTotal} sheet), tetapi tidak ditemukan baris data yang terbaca.`
+          );
+        } else {
+          showFeedback(
+            'success',
+            `${parsed.length} file berhasil dimuat (${sheetTotal} sheet, ${rowTotal.toLocaleString('id-ID')} baris siap diproses).`
+          );
+        }
       } catch {
         showFeedback(
           'error',
@@ -110,6 +126,7 @@ export default function App() {
     setWorkbooks(sample);
     setOrderedSheetIds(sheetIds);
     setSelectedSheetIds(new Set(sheetIds));
+    setInspectedSheetId(sheetIds[0] ?? null);
     if (activeView === 'guide') {
       setActiveView('merge');
     }
@@ -193,6 +210,7 @@ export default function App() {
   const handleDragLeave = (e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
+    if (e.currentTarget.contains(e.relatedTarget as Node)) return;
     setIsDragging(false);
   };
 
@@ -207,7 +225,7 @@ export default function App() {
       <input
         ref={fileInputRef}
         type="file"
-        accept=".xlsx,.xls,.csv"
+        accept=".xlsx,.xlsm,.xls,.csv,.ods"
         multiple
         onChange={(e) => void handleFilesSelected(e.target.files)}
         className="hidden"
@@ -370,21 +388,34 @@ export default function App() {
                         </button>
                       </div>
 
-                      <div className="mt-2 space-y-1 border-t border-slate-200/70 pt-2">
-                        {wb.sheets.map((sh) => (
-                          <div
-                            key={sh.id}
-                            className="flex items-center justify-between gap-2 text-[11px] text-slate-600"
-                          >
-                            <span className="flex min-w-0 items-center gap-1.5">
-                              <FileSpreadsheet className="h-3 w-3 shrink-0 text-emerald-700" />
-                              <span className="truncate">{sh.sheetName}</span>
-                            </span>
-                            <span className="shrink-0 font-mono text-[10px] text-slate-400 tabular-nums">
-                              {sh.rowCount}×{sh.colCount}
-                            </span>
-                          </div>
-                        ))}
+                      <div className="mt-2 space-y-0.5 border-t border-slate-200/70 pt-2">
+                        {wb.sheets.map((sh) => {
+                          const isInspected = inspectedSheetId === sh.id;
+                          return (
+                            <button
+                              key={sh.id}
+                              type="button"
+                              onClick={() => {
+                                setInspectedSheetId(sh.id);
+                                setPreviewIntentToken((t) => t + 1);
+                                if (activeView === 'guide') setActiveView('merge');
+                              }}
+                              className={`flex w-full items-center justify-between gap-2 rounded px-1.5 py-1 text-[11px] transition-colors ${
+                                isInspected
+                                  ? 'bg-emerald-50 font-semibold text-emerald-900'
+                                  : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+                              }`}
+                            >
+                              <span className="flex min-w-0 items-center gap-1.5">
+                                <FileSpreadsheet className="h-3 w-3 shrink-0 text-emerald-700" />
+                                <span className="truncate">{sh.sheetName}</span>
+                              </span>
+                              <span className="shrink-0 font-mono text-[10px] text-slate-400 tabular-nums">
+                                {sh.rowCount}×{sh.colCount}
+                              </span>
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
                   ))}
@@ -422,7 +453,7 @@ export default function App() {
         </aside>
 
         {/* Main Content Viewport */}
-        <main className="relative flex-1 min-w-0 p-6 lg:p-8">
+        <main className="relative flex-1 min-w-0 p-5 lg:p-6">
           {/* Drag Overlay */}
           {isDragging && (
             <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-slate-900/20 backdrop-blur-[1px]">
@@ -521,6 +552,12 @@ export default function App() {
               allSheets={allSheets}
               orderedSheetIds={orderedSheetIds}
               selectedSheetIds={selectedSheetIds}
+              inspectedSheetId={inspectedSheetId}
+              previewIntentToken={previewIntentToken}
+              onSelectInspectSheet={(id) => {
+                setInspectedSheetId(id);
+                setPreviewIntentToken((t) => t + 1);
+              }}
               onToggleSheet={handleToggleSheet}
               onSelectAll={handleSelectAllSheets}
               onClearSelection={handleClearSheetSelection}
@@ -530,6 +567,8 @@ export default function App() {
           ) : (
             <SplitWorkspace
               allSheets={allSheets}
+              inspectedSheetId={inspectedSheetId}
+              previewIntentToken={previewIntentToken}
               onNotify={(msg) => showFeedback('success', msg)}
             />
           )}

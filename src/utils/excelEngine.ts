@@ -249,23 +249,31 @@ function extractRichSheetFromExcelJS(
   workbookId: string,
   fileName: string
 ): ParsedSheet {
-  const rowCountRaw = ws.rowCount || 0;
-  let maxCol = ws.columnCount || 0;
+  let rowCountRaw = ws.rowCount || ws.actualRowCount || 0;
+  let maxCol = ws.columnCount || ws.actualColumnCount || 0;
 
-  // Scan rows for true maxCol
-  for (let r = 1; r <= rowCountRaw; r++) {
-    const row = ws.getRow(r);
-    if (row.cellCount > maxCol) maxCol = row.cellCount;
-  }
+  // Scan actual populated rows and cells so sparse columns or missing <dimension> tags never hide data
+  ws.eachRow({ includeEmpty: false }, (row, rowNumber) => {
+    if (rowNumber > rowCountRaw) rowCountRaw = rowNumber;
+    row.eachCell({ includeEmpty: false }, (_cell, colNumber) => {
+      if (colNumber > maxCol) maxCol = colNumber;
+    });
+  });
 
-  // Parse merges
+  // Parse merges safely
   const merges: MergeRange[] = [];
-  const rawMerges = ws.model?.merges ?? [];
+  let rawMerges: string[] = [];
+  try {
+    rawMerges = ws.model?.merges ?? [];
+  } catch {
+    rawMerges = [];
+  }
   for (const ref of rawMerges) {
     const parsed = parseRangeRef(ref);
     if (parsed) {
       merges.push(parsed);
       if (parsed.right > maxCol) maxCol = parsed.right;
+      if (parsed.bottom > rowCountRaw) rowCountRaw = parsed.bottom;
     }
   }
 
@@ -289,7 +297,12 @@ function extractRichSheetFromExcelJS(
     for (let c = 1; c <= maxCol; c++) {
       const cell = row.getCell(c);
       const isSlaveMergedCell = Boolean(cell.isMerged && cell.master !== cell);
-      const style = cloneStyle(cell.style);
+      let style: Partial<ExcelJS.Style> = {};
+      try {
+        style = cloneStyle(cell.style);
+      } catch {
+        style = {};
+      }
 
       if (isSlaveMergedCell) {
         cells.push({
@@ -363,6 +376,19 @@ function extractRichSheetFromExcelJS(
   const rows = richRows.map((r) => r.cells.map((c) => c.rawValue));
   const displayRows = richRows.map((r) => r.cells.map((c) => c.displayText));
 
+  let views: Partial<ExcelJS.WorksheetView>[] = [];
+  let pageSetup: Partial<ExcelJS.PageSetup> | undefined;
+  let properties: Partial<ExcelJS.WorksheetProperties> | undefined;
+  let tabColor: Partial<ExcelJS.Color> | undefined;
+  try {
+    views = ws.views ? deepClone(ws.views) : [];
+    pageSetup = ws.pageSetup ? deepClone(ws.pageSetup) : undefined;
+    properties = ws.properties ? deepClone(ws.properties) : undefined;
+    tabColor = ws.properties?.tabColor ? deepClone(ws.properties.tabColor) : undefined;
+  } catch {
+    // Keep defaults if worksheet metadata has malformed fields
+  }
+
   return {
     id: generateId('sh'),
     workbookId,
@@ -376,10 +402,10 @@ function extractRichSheetFromExcelJS(
     richRows,
     richColumns,
     merges,
-    views: ws.views ? deepClone(ws.views) : [],
-    pageSetup: ws.pageSetup ? deepClone(ws.pageSetup) : undefined,
-    properties: ws.properties ? deepClone(ws.properties) : undefined,
-    tabColor: ws.properties?.tabColor ? deepClone(ws.properties.tabColor) : undefined,
+    views,
+    pageSetup,
+    properties,
+    tabColor,
   };
 }
 
@@ -388,39 +414,76 @@ function parseFallbackWithSheetJS(
   workbookId: string,
   fileName: string
 ): ParsedWorkbook {
-  const wb = XLSX.read(buffer, { type: 'array', cellDates: true });
+  const wb = XLSX.read(buffer, { type: 'array', cellDates: true, cellNF: true, cellStyles: true });
   const sheets: ParsedSheet[] = wb.SheetNames.map((sheetName) => {
     const ws = wb.Sheets[sheetName];
+    const ref = ws['!ref'];
+    const decodedRange = ref ? XLSX.utils.decode_range(ref) : null;
+
     const rawRows = XLSX.utils.sheet_to_json<unknown[]>(ws, {
       header: 1,
       defval: '',
       blankrows: true,
     });
 
-    const maxCol = rawRows.reduce(
-      (max, r) => Math.max(max, Array.isArray(r) ? r.length : 0),
-      0
+    const maxCol = Math.max(
+      decodedRange ? decodedRange.e.c + 1 : 0,
+      rawRows.reduce((max, r) => Math.max(max, Array.isArray(r) ? r.length : 0), 0)
     );
 
-    const richRows: RichRow[] = rawRows.map((r) => {
+    const sheetMerges: MergeRange[] = (ws['!merges'] ?? []).map((m) => ({
+      top: m.s.r + 1,
+      left: m.s.c + 1,
+      bottom: m.e.r + 1,
+      right: m.e.c + 1,
+    }));
+
+    const sheetCols: RichColumn[] = Array.from({ length: maxCol }, (_, cIdx) => {
+      const colInfo = ws['!cols']?.[cIdx];
+      return {
+        width: colInfo?.wch ? Math.max(8, colInfo.wch + 2) : 16,
+        hidden: Boolean(colInfo?.hidden),
+      };
+    });
+
+    const richRows: RichRow[] = rawRows.map((r, rIdx) => {
       const arr = Array.isArray(r) ? r : [];
-      const cells: RichCell[] = Array.from({ length: maxCol }, (_, i) => {
-        const val = arr[i];
+      const rowInfo = ws['!rows']?.[rIdx];
+      const cells: RichCell[] = Array.from({ length: maxCol }, (_, cIdx) => {
+        const cellAddr = XLSX.utils.encode_cell({ r: rIdx, c: cIdx });
+        const cellObj = ws[cellAddr] as XLSX.CellObject | undefined;
+        const val = arr[cIdx];
         const raw = normalizePrimitive(val);
-        const excelVal: ExcelJS.CellValue =
-          val instanceof Date
+        const numFmt = typeof cellObj?.z === 'string' ? cellObj.z : undefined;
+
+        const excelVal: ExcelJS.CellValue = cellObj?.f
+          ? {
+              formula: cellObj.f,
+              result: (val instanceof Date
+                ? val
+                : typeof val === 'number' || typeof val === 'boolean' || typeof val === 'string'
+                  ? val
+                  : raw ?? '') as ExcelJS.CellFormulaValue['result'],
+            }
+          : val instanceof Date
             ? val
             : typeof val === 'number' || typeof val === 'boolean' || typeof val === 'string'
               ? val
               : raw ?? '';
+
         return {
           rawValue: raw,
-          displayText: formatDisplayFallback(raw),
+          displayText: cellObj?.w || formatDisplayFallback(raw, numFmt),
           excelValue: excelVal,
-          style: {},
+          style: numFmt ? { numFmt } : {},
+          isFormula: Boolean(cellObj?.f),
         };
       });
-      return { cells };
+      return {
+        height: rowInfo?.hpt,
+        hidden: Boolean(rowInfo?.hidden),
+        cells,
+      };
     });
 
     while (richRows.length > 0 && isRichRowEmpty(richRows[richRows.length - 1])) {
@@ -441,8 +504,8 @@ function parseFallbackWithSheetJS(
       colCount: maxCol,
       headers: extractHeadersFromRows(rows, 0),
       richRows,
-      richColumns: Array.from({ length: maxCol }, () => ({ width: 16 })),
-      merges: [],
+      richColumns: sheetCols,
+      merges: sheetMerges,
       views: [],
     };
   });
@@ -464,21 +527,29 @@ export async function parseExcelFiles(files: File[]): Promise<ParsedWorkbook[]> 
     const isXlsx = /\.xlsx$/i.test(file.name);
 
     if (isXlsx) {
-      const wb = new ExcelJS.Workbook();
-      await wb.xlsx.load(buffer);
-      const sheets = wb.worksheets.map((ws) =>
-        extractRichSheetFromExcelJS(ws, workbookId, file.name)
-      );
-      workbooks.push({
-        id: workbookId,
-        fileName: file.name,
-        fileSize: file.size,
-        sheets,
-      });
-    } else {
-      // Legacy .xls or .csv
-      workbooks.push(parseFallbackWithSheetJS(buffer, workbookId, file.name));
+      try {
+        const wb = new ExcelJS.Workbook();
+        await wb.xlsx.load(buffer);
+        const sheets = wb.worksheets.map((ws) =>
+          extractRichSheetFromExcelJS(ws, workbookId, file.name)
+        );
+        const hasAnyData = sheets.some((s) => s.rowCount > 0 && s.colCount > 0);
+        if (sheets.length > 0 && hasAnyData) {
+          workbooks.push({
+            id: workbookId,
+            fileName: file.name,
+            fileSize: file.size,
+            sheets,
+          });
+          continue;
+        }
+      } catch {
+        // Fall through to SheetJS fallback if ExcelJS cannot read non-standard/complex .xlsx
+      }
     }
+
+    // Legacy .xls, .csv, .xlsm, .ods, or fallback for non-standard .xlsx
+    workbooks.push(parseFallbackWithSheetJS(buffer, workbookId, file.name));
   }
 
   return workbooks;

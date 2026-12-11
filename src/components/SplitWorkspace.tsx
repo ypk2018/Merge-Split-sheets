@@ -13,6 +13,8 @@ import { DataTablePreview } from './DataTablePreview';
 
 interface SplitWorkspaceProps {
   allSheets: ParsedSheet[];
+  inspectedSheetId?: string | null;
+  previewIntentToken?: number;
   onNotify: (message: string) => void;
 }
 
@@ -22,8 +24,15 @@ const SPLIT_METHODS: { value: SplitMethod; label: string }[] = [
   { value: 'by-parts', label: 'Bagi Rata N Bagian' },
 ];
 
-export function SplitWorkspace({ allSheets, onNotify }: SplitWorkspaceProps) {
-  const [sourceSheetId, setSourceSheetId] = useState<string>(() => allSheets[0]?.id ?? '');
+export function SplitWorkspace({
+  allSheets,
+  inspectedSheetId,
+  previewIntentToken = 0,
+  onNotify,
+}: SplitWorkspaceProps) {
+  const [sourceSheetId, setSourceSheetId] = useState<string>(
+    () => inspectedSheetId || allSheets[0]?.id || ''
+  );
   const [options, setOptions] = useState<SplitOptions>({
     method: 'by-column',
     columnIndex: 1,
@@ -39,6 +48,14 @@ export function SplitWorkspace({ allSheets, onNotify }: SplitWorkspaceProps) {
   const [excludedGroupNames, setExcludedGroupNames] = useState<Set<string>>(new Set());
   const [previewGroupId, setPreviewGroupId] = useState<string>('');
   const [isExporting, setIsExporting] = useState(false);
+
+  // Sync when user clicks a sheet in the sidebar
+  useEffect(() => {
+    if (previewIntentToken > 0 && inspectedSheetId) {
+      setSourceSheetId(inspectedSheetId);
+      setExcludedGroupNames(new Set());
+    }
+  }, [previewIntentToken, inspectedSheetId]);
 
   const sourceSheet = useMemo(() => {
     const found = allSheets.find((s) => s.id === sourceSheetId);
@@ -118,11 +135,11 @@ export function SplitWorkspace({ allSheets, onNotify }: SplitWorkspaceProps) {
   }, [sourceSheet, options.headerRowCount]);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
       {/* Header & CTA */}
-      <div className="flex flex-wrap items-end justify-between gap-4 border-b border-slate-200 pb-5">
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
         <div>
-          <h1 className="text-xl font-bold tracking-tight text-slate-900 text-balance">
+          <h1 className="text-lg font-bold tracking-tight text-slate-900 text-balance">
             Pisah Satu Sheet Menjadi Banyak Sheet atau File
           </h1>
           <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-500 tabular-nums">
